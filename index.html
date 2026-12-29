@@ -392,6 +392,7 @@
                     <div class="setting-label"><svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg> Modo Oscuro</div>
                     <label class="switch"><input type="checkbox" id="dark-mode-toggle" onchange="Haptics.medium(); switchTheme(this.checked)"><span class="slider"></span></label>
                 </div>
+                <div class="setting-col liquid-glass-3d" style="margin-top:20px"><div class="setting-label">Tu biblioteca, a salvo</div><div class="setting-desc">Tus canciones guardadas, historial y ajustes se conservan cuando la aplicación se actualiza.</div><div style="display:flex;gap:10px;flex-wrap:wrap"><button class="tool-btn" onclick="exportLibrary()">Exportar biblioteca</button><label class="tool-btn" style="display:inline-flex;align-items:center">Importar<input type="file" accept="application/json" hidden onchange="importLibrary(this.files[0])"></label></div></div>
                 <div class="setting-col liquid-glass-3d" style="margin-top: 20px;">
                     <div class="setting-label" style="justify-content: space-between;">
                         <span style="display:flex; align-items:center; gap:10px;"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M8 14s1.5 2 4 2 4-2 4-2"></path><line x1="9" y1="9" x2="9.01" y2="9"></line><line x1="15" y1="9" x2="15.01" y2="9"></line></svg> Suavidad de la barra</span>
@@ -1018,6 +1019,45 @@
           const sess=readJSON('lynor_session_v1',null);
           if(sess&&Array.isArray(sess.queue)&&sess.queue[sess.index]){ isShuffle=!!sess.shuffle; repeatMode=sess.repeat||0; loadAndPlayTrack(sess.queue,sess.index,true,false); }
         })();
+
+
+        /* ===== Base de datos local: la biblioteca sobrevive a las actualizaciones ===== */
+        const LYNOR_DB_KEYS=['lynor_music_favs_v2','lynor_recents_v1','lynor_session_v1','lynor_searches_v1','lynor_theme','lynor_volume'];
+        let lynorDB=null;
+        function openLynorDB(){ return new Promise(resolve=>{ if(!('indexedDB' in window))return resolve(null);
+          const req=indexedDB.open('lynor-music',1);
+          req.onupgradeneeded=()=>{ const db=req.result; if(!db.objectStoreNames.contains('kv'))db.createObjectStore('kv'); };
+          req.onsuccess=()=>resolve(req.result); req.onerror=()=>resolve(null); }); }
+        function dbGet(db,key){ return new Promise(r=>{ try{const q=db.transaction('kv').objectStore('kv').get(key);q.onsuccess=()=>r(q.result);q.onerror=()=>r(undefined);}catch(e){r(undefined);} }); }
+        function dbSet(key,value){ if(!lynorDB)return; try{lynorDB.transaction('kv','readwrite').objectStore('kv').put(value,key);}catch(e){} }
+        const _storageSet=storage.set.bind(storage);
+        storage.set=(k,v)=>{ const ok=_storageSet(k,v); dbSet(k,v); return ok; };
+        async function initLibraryDB(){
+          lynorDB=await openLynorDB(); if(!lynorDB)return;
+          // Migración sin pérdida: lo que ya existía pasa a la base de datos
+          for(const key of LYNOR_DB_KEYS){ const inDB=await dbGet(lynorDB,key); const inLocal=storage.get(key);
+            if(inDB===undefined&&inLocal!==null)dbSet(key,inLocal);
+            else if(inDB!==undefined&&inLocal===null)_storageSet(key,inDB); }
+          // Respaldo de ajustes de letras por canción
+          try{ for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i); if(k&&k.startsWith('lynor_lyrics_offset_'))dbSet(k,localStorage.getItem(k));} }catch(e){}
+          // Hidratar desde la base de datos si trae datos
+          const favRaw=await dbGet(lynorDB,'lynor_music_favs_v2');
+          if(favRaw){ try{const parsed=JSON.parse(favRaw); if(Array.isArray(parsed)&&parsed.length){favorites=parsed.filter(t=>t&&t.trackId&&t.previewUrl);renderTrackList(favorites,favoritesListEl);checkFavoriteStatus();}}catch(e){} }
+          const recRaw=await dbGet(lynorDB,'lynor_recents_v1');
+          if(recRaw){ try{const parsed=JSON.parse(recRaw); if(Array.isArray(parsed)&&parsed.length){recents=parsed;renderSmartHome();}}catch(e){} }
+        }
+        function exportLibrary(){ const data={app:'LYNOR Music',version:1,exportedAt:new Date().toISOString(),favorites,recents,searches:recentSearches()};
+          const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'}); const a=document.createElement('a');
+          a.href=URL.createObjectURL(blob);a.download='mi-biblioteca-lynor.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);showToast('Biblioteca exportada.'); }
+        async function importLibrary(file){ if(!file)return; try{ const data=JSON.parse(await file.text());
+            if(!data||!Array.isArray(data.favorites))throw new Error('formato');
+            const clean=data.favorites.filter(t=>t&&t.trackId&&t.previewUrl).slice(0,500);
+            const merged=[...clean,...favorites.filter(f=>!clean.some(c=>String(c.trackId)===String(f.trackId)))];
+            favorites=merged; storage.set('lynor_music_favs_v2',JSON.stringify(favorites)); renderTrackList(favorites,favoritesListEl);
+            if(Array.isArray(data.recents)){recents=data.recents.filter(t=>t&&t.trackId).slice(0,30);storage.set('lynor_recents_v1',JSON.stringify(recents));renderSmartHome();}
+            showToast('Biblioteca importada: '+clean.length+' canciones.'); }
+          catch(e){ showToast('Ese archivo no es una biblioteca de LYNOR.'); } }
+        initLibraryDB();
 
         renderTrackList(favorites, favoritesListEl);
         updatePhysicsEngine(); kickPhysics(); fetchMusic("Top Hits 2026", exploreResultsEl, true);
